@@ -143,6 +143,8 @@ services:
       MLFLOW_TRACKING_URI: http://mlflow:5000
       MODEL_NAME: fraud-detector
       MODEL_STAGE: Production
+      MODEL_FEATURE_COLUMNS_PATH: /app/model_artifacts/feature_columns.json
     volumes:
       - ./src/serving:/app/serving
       - ./configs:/app/configs
+      - ./data/processed/model_artifacts:/app/model_artifacts:ro

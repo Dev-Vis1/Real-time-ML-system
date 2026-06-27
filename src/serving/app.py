@@ -4,10 +4,12 @@ from datetime import datetime
 from typing import Any
 
 import mlflow
+import numpy as np
 import pandas as pd
 import redis
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
+from mlflow.tracking import MlflowClient
 from pydantic import BaseModel, Field
 from prometheus_fastapi_instrumentator import Instrumentator
 
@@ -21,6 +23,11 @@ class Settings(BaseModel):
     mlflow_tracking_uri: str = Field(default=os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000"))
     model_name: str = Field(default=os.getenv("MODEL_NAME", "fraud-detector"))
     model_stage: str = Field(default=os.getenv("MODEL_STAGE", "Production"))
+    suspicious_threshold: float = Field(default=float(os.getenv("SUSPICIOUS_THRESHOLD", "0.15")))
+    red_alert_threshold: float = Field(default=float(os.getenv("RED_ALERT_THRESHOLD", "0.40")))
+    model_feature_columns_path: str = Field(
+        default=os.getenv("MODEL_FEATURE_COLUMNS_PATH", "/app/model_artifacts/feature_columns.json")
+    )
 
     allow_heuristic_fallback: bool = Field(
         default=os.getenv("ALLOW_HEURISTIC_FALLBACK", "true").lower() == "true"
@@ -39,6 +46,7 @@ class PredictRequest(BaseModel):
 class PredictResponse(BaseModel):
     score: float
     label: int
+    risk_level: str
     model_source: str
 
 
@@ -50,18 +58,40 @@ Instrumentator().instrument(app).expose(app)
 _redis_client: redis.Redis | None = None
 _model: Any = None
 _model_error: str | None = None
+_model_uri: str | None = None
+_model_feature_columns: list[str] | None = None
 
 
 def _load_model() -> None:
-    global _model, _model_error
+    global _model, _model_error, _model_uri
 
     try:
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
-        model_uri = f"models:/{settings.model_name}/{settings.model_stage}"
-        _model = mlflow.pyfunc.load_model(model_uri)
-        _model_error = None
+        stage_uri = f"models:/{settings.model_name}/{settings.model_stage}"
+
+        try:
+            _model = mlflow.pyfunc.load_model(stage_uri)
+            _model_uri = stage_uri
+            _model_error = None
+            _hydrate_model_feature_columns_from_model()
+            return
+        except Exception as stage_exc:
+            client = MlflowClient()
+            versions = client.search_model_versions(f"name='{settings.model_name}'")
+            if not versions:
+                raise RuntimeError(
+                    f"No model versions found for '{settings.model_name}'. Stage load error: {stage_exc}"
+                ) from stage_exc
+
+            latest = sorted(versions, key=lambda v: int(v.version), reverse=True)[0]
+            latest_uri = f"models:/{settings.model_name}/{latest.version}"
+            _model = mlflow.pyfunc.load_model(latest_uri)
+            _model_uri = latest_uri
+            _model_error = None
+            _hydrate_model_feature_columns_from_model()
     except Exception as exc:  # pragma: no cover - environment dependent
         _model = None
+        _model_uri = None
         _model_error = str(exc)
 
 
@@ -82,9 +112,53 @@ def _connect_redis() -> None:
         _redis_client = None
 
 
+def _load_feature_columns() -> None:
+    global _model_feature_columns
+
+    candidates = [
+        settings.model_feature_columns_path,
+        "data/processed/model_artifacts/feature_columns.json",
+    ]
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            cols = payload.get("columns", [])
+            if isinstance(cols, list) and cols:
+                _model_feature_columns = [str(c) for c in cols]
+                return
+        except Exception:
+            continue
+
+    _model_feature_columns = None
+
+
+def _hydrate_model_feature_columns_from_model() -> None:
+    global _model_feature_columns
+
+    try:
+        impl = getattr(_model, "_model_impl", None)
+        sk_model = getattr(impl, "sklearn_model", None)
+        if sk_model is None:
+            return
+
+        cols: list[str] | None = None
+        if hasattr(sk_model, "get_booster"):
+            booster = sk_model.get_booster()
+            cols = booster.feature_names
+        elif hasattr(sk_model, "feature_names_in_"):
+            cols = list(sk_model.feature_names_in_)
+
+        if cols:
+            _model_feature_columns = [str(c) for c in cols]
+    except Exception:
+        return
+
+
 @app.on_event("startup")
 def startup() -> None:
     _connect_redis()
+    _load_feature_columns()
     _load_model()
 
 
@@ -303,12 +377,21 @@ def ui() -> str:
 
                 const data = await response.json();
                 const scorePct = (Number(data.score) * 100).toFixed(2);
-                const isFraud = Number(data.label) === 1;
+                const level = String(data.risk_level || "likely_legitimate");
 
-                riskEl.className = "risk " + (isFraud ? "danger" : "ok");
-                riskEl.textContent = isFraud ? "Fraud detected" : "Likely legitimate";
+                if (level === "red_alert") {
+                    riskEl.className = "risk danger";
+                    riskEl.textContent = "Red alert";
+                } else if (level === "suspicious") {
+                    riskEl.className = "risk danger";
+                    riskEl.textContent = "Suspicious";
+                } else {
+                    riskEl.className = "risk ok";
+                    riskEl.textContent = "Likely legitimate";
+                }
+
                 detailsEl.textContent =
-                    "Risk score: " + scorePct + "% | Label: " + data.label + " | Source: " + data.model_source;
+                    "Risk score: " + scorePct + "% | Risk level: " + level + " | Source: " + data.model_source;
                 resultBox.classList.add("show");
             } catch (error) {
                 riskEl.className = "risk danger";
@@ -344,6 +427,7 @@ def ready() -> dict[str, Any]:
         "ready": ready_now,
         "redis": redis_ok,
         "model_loaded": _model is not None,
+        "model_uri": _model_uri,
         "heuristic_fallback": settings.allow_heuristic_fallback,
         "model_error": _model_error,
     }
@@ -389,6 +473,59 @@ def _heuristic_score(request: PredictRequest, features: dict[str, float]) -> flo
     return max(0.0, min(score, 0.99))
 
 
+def _risk_band(score: float) -> tuple[int, str]:
+    if score >= settings.red_alert_threshold:
+        return 1, "red_alert"
+    if score >= settings.suspicious_threshold:
+        return 1, "suspicious"
+    return 0, "likely_legitimate"
+
+
+def _prepare_model_features(row: dict[str, Any]) -> pd.DataFrame:
+    ts = row.get("timestamp")
+    hour = int(row.get("hour_of_day", 0))
+    day_of_week = int(getattr(ts, "weekday", lambda: 0)()) if ts is not None else 0
+    amount = float(row.get("amount", 0.0))
+    country = str(row.get("country", ""))
+    user_home_country = str(row.get("user_home_country", country))
+
+    row.setdefault("day_of_week", day_of_week)
+    row.setdefault("is_weekend", int(day_of_week >= 5))
+    row.setdefault("amount_log", float(np.log1p(amount)))
+    row.setdefault("is_foreign_country", int(country != user_home_country))
+    row.setdefault("iso_forest_score", 0.0)
+    row.setdefault("iso_forest_flag", 0)
+
+    x = pd.DataFrame([row]).copy()
+
+    if "timestamp" in x.columns:
+        x = x.drop(columns=["timestamp"])
+
+    for c in ["user_id", "merchant_id", "merchant_category", "country", "user_home_country"]:
+        if c in x.columns:
+            x[c] = x[c].astype(str)
+
+    x = pd.get_dummies(
+        x,
+        columns=[c for c in ["merchant_category", "country", "user_home_country"] if c in x.columns],
+        dummy_na=True,
+    )
+
+    if "user_id" in x.columns:
+        x["user_id_hash"] = x["user_id"].map(lambda v: hash(v) % 100_000).astype("int32")
+        x = x.drop(columns=["user_id"])
+    if "merchant_id" in x.columns:
+        x["merchant_id_hash"] = x["merchant_id"].map(lambda v: hash(v) % 100_000).astype("int32")
+        x = x.drop(columns=["merchant_id"])
+
+    x = x.replace([float("inf"), float("-inf")], pd.NA).fillna(0.0)
+
+    if _model_feature_columns:
+        x = x.reindex(columns=_model_feature_columns, fill_value=0.0)
+
+    return x
+
+
 @app.post("/predict", response_model=PredictResponse)
 def predict(payload: PredictRequest) -> PredictResponse:
     online_features = _read_online_features(payload.user_id)
@@ -399,22 +536,27 @@ def predict(payload: PredictRequest) -> PredictResponse:
         "amount": payload.amount,
         "merchant_category": payload.merchant_category,
         "country": payload.country,
+        "user_home_country": payload.country,
+        "timestamp": payload.timestamp,
         "hour_of_day": payload.timestamp.hour,
         **online_features,
     }
 
     if _model is not None:
         try:
-            scored = _model.predict(pd.DataFrame([row]))
+            prepared = _prepare_model_features(row)
+            scored = _model.predict(prepared)
             score = float(scored[0])
             score = max(0.0, min(score, 1.0))
-            return PredictResponse(score=score, label=int(score >= 0.5), model_source="mlflow")
+            label, risk_level = _risk_band(score)
+            return PredictResponse(score=score, label=label, risk_level=risk_level, model_source="mlflow")
         except Exception as exc:
             if not settings.allow_heuristic_fallback:
                 raise HTTPException(status_code=500, detail=f"Model inference failed: {exc}") from exc
 
     if settings.allow_heuristic_fallback:
         score = _heuristic_score(payload, online_features)
-        return PredictResponse(score=score, label=int(score >= 0.5), model_source="heuristic")
+        label, risk_level = _risk_band(score)
+        return PredictResponse(score=score, label=label, risk_level=risk_level, model_source="heuristic")
 
     raise HTTPException(status_code=503, detail="Model unavailable and fallback disabled")
