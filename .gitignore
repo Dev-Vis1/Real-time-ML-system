@@ -44,3 +44,10 @@ Thumbs.db
 .idea/
 .vscode/settings.json
 *.swp
+
+# ── LaTeX source (local book workflow) ─────────────────────────────────────
+*.tex
+*.aux
+*.log
+*.out
+*.toc

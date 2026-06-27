@@ -57,3 +57,14 @@ stages:
       - configs/feature_config.yaml
     # No outs — writes to Redis (external system)
     # Run this manually after build_features: dvc repro push_features_online
+
+  generate_monitoring_report:
+    cmd: python src/monitoring/generate_monitoring_report.py
+    deps:
+      - src/monitoring/generate_monitoring_report.py
+      - data/features/offline/
+      - data/processed/model_artifacts/training_report.json
+      - configs/model_config.yaml
+    outs:
+      - data/processed/monitoring_report.json:
+          cache: false
