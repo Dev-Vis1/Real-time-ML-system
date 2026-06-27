@@ -1,0 +1,81 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Feature definitions — single source of truth
+#
+# Two stores:
+#   offline  → Parquet on disk (DVC-tracked), used for training
+#   online   → Redis, used for sub-100ms inference
+#
+# Convention: every feature that goes online MUST also exist offline.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Raw columns expected from the data source
+raw_schema:
+  transaction_id: string
+  user_id: string
+  merchant_id: string
+  timestamp: timestamp
+  amount: float
+  merchant_category: string       # e.g. "grocery", "electronics", "travel"
+  country: string                 # ISO 3166-1 alpha-2
+  is_fraud: int                   # 0 or 1  (label — NOT used at serving time)
+
+# ── User-level aggregation features ──────────────────────────────────────────
+# These capture behavioural patterns over time windows.
+# Spark will compute these in the data pipeline; Redis will serve them.
+user_features:
+  windows: [1h, 24h, 7d]         # lookback windows
+  aggregations:
+    - name: tx_count              # transaction count in window
+      col: transaction_id
+      fn: count
+    - name: avg_amount            # average transaction amount in window
+      col: amount
+      fn: mean
+    - name: max_amount
+      col: amount
+      fn: max
+    - name: std_amount            # volatility of spend
+      col: amount
+      fn: stddev
+    - name: unique_merchants      # breadth of merchants used
+      col: merchant_id
+      fn: count_distinct
+    - name: unique_countries      # cross-border activity
+      col: country
+      fn: count_distinct
+
+# ── Transaction-level features ────────────────────────────────────────────────
+# Computed at the row level, not aggregated.
+transaction_features:
+  - name: hour_of_day             # 0–23 — fraud spikes at night
+    source: timestamp
+    fn: hour
+  - name: day_of_week             # 0=Mon, 6=Sun
+    source: timestamp
+    fn: dayofweek
+  - name: is_weekend
+    source: timestamp
+    fn: is_weekend
+  - name: amount_log              # log-transform to handle skew
+    source: amount
+    fn: log1p
+  - name: is_foreign_country      # tx country != user's home country
+    source: [country, user_home_country]
+    fn: not_equal
+
+# ── Isolation Forest score ────────────────────────────────────────────────────
+# Computed during training, stored as a feature for XGBoost (Stage 2).
+anomaly_features:
+  - name: iso_forest_score        # raw anomaly score (higher = more anomalous)
+    model: isolation_forest
+  - name: iso_forest_flag         # binary: 1 if score > threshold
+    model: isolation_forest
+
+# ── Redis key schema ──────────────────────────────────────────────────────────
+# At serving time, FastAPI fetches pre-computed features from Redis.
+# Key pattern: "user_features:{user_id}:{window}"
+# Value: JSON hash of feature name → value
+redis:
+  key_prefix: "user_features"
+  ttl_seconds: 86400              # 24h — features expire after 1 day
+  serialization: json

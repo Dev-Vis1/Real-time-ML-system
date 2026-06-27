@@ -1,0 +1,138 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────
+# Real-time Fraud Detection — Local Dev Stack
+#
+# Services:
+#   postgres    → MLflow backend store
+#   mlflow      → Experiment tracking + model registry (port 5000)
+#   redis       → Online feature store (port 6379)
+#   prometheus  → Metrics scraping (port 9090)
+#   grafana     → Dashboards (port 3000)
+#   api         → FastAPI inference service (port 8000)   ← you build this
+#
+# Start everything:  docker compose up -d
+# MLflow UI:         http://localhost:5000
+# Grafana:           http://localhost:3000  (admin / admin)
+# API docs:          http://localhost:8000/docs
+# ─────────────────────────────────────────────
+
+networks:
+  fraud-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  mlflow-artifacts:
+  prometheus-data:
+  grafana-data:
+  redis-data:
+
+services:
+
+  # ── Backend store for MLflow ──────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: fraud-postgres
+    networks: [fraud-net]
+    environment:
+      POSTGRES_USER: mlflow
+      POSTGRES_PASSWORD: mlflow
+      POSTGRES_DB: mlflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlflow"]
+      interval: 10s
+      retries: 5
+
+  # ── MLflow tracking server ────────────────────────────────────────────────
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.19.0
+    container_name: fraud-mlflow
+    networks: [fraud-net]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql://mlflow:mlflow@postgres:5432/mlflow
+      MLFLOW_ARTIFACT_ROOT: /mlflow/artifacts
+    volumes:
+      - mlflow-artifacts:/mlflow/artifacts
+    command: >
+      mlflow server
+      --backend-store-uri postgresql://mlflow:mlflow@postgres:5432/mlflow
+      --artifacts-destination /mlflow/artifacts
+      --host 0.0.0.0
+      --port 5000
+
+  # ── Online feature store ──────────────────────────────────────────────────
+  redis:
+    image: redis:7.4-alpine
+    container_name: fraud-redis
+    networks: [fraud-net]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    command: redis-server --save 60 1 --loglevel warning
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      retries: 5
+
+  # ── Metrics collection ────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    container_name: fraud-prometheus
+    networks: [fraud-net]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+
+  # ── Dashboards ────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: fraud-grafana
+    networks: [fraud-net]
+    depends_on: [prometheus]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+  # ── FastAPI inference service (you build the image) ───────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    container_name: fraud-api
+    networks: [fraud-net]
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_NAME: fraud-detector
+      MODEL_STAGE: Production
+    volumes:
+      - ./src/serving:/app/serving
+      - ./configs:/app/configs
+    # comment this out until you've built the serving layer
+    profiles: [serving]

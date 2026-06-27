@@ -1,0 +1,77 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Model configuration
+#
+# Two-stage pipeline:
+#   Stage 1 — Isolation Forest  (unsupervised, anomaly scoring)
+#   Stage 2 — XGBoost           (supervised, fraud probability)
+#
+# The IF score feeds into XGBoost as a feature.
+# Final decision threshold is separate from model threshold (business logic).
+# ─────────────────────────────────────────────────────────────────────────────
+
+experiment:
+  name: fraud-detection
+  tags:
+    team: ml-platform
+    version: "1.0"
+
+# ── Stage 1: Isolation Forest ─────────────────────────────────────────────────
+isolation_forest:
+  # sklearn params
+  n_estimators: 200
+  max_samples: auto              # "auto" = min(256, n_samples)
+  contamination: 0.015           # expected fraud rate ~1.5%
+  max_features: 1.0
+  bootstrap: false
+  random_state: 42
+  n_jobs: -1
+
+  # Training behaviour
+  train_on_non_fraud_only: true  # IMPORTANT: fit IF only on legitimate transactions
+                                 # to learn "normal" — then score everything
+
+  # Score threshold for the binary flag feature
+  score_threshold: -0.05         # sklearn IF: more negative = more anomalous
+
+# ── Stage 2: XGBoost ─────────────────────────────────────────────────────────
+xgboost:
+  # Model params — starting point, Optuna will tune these
+  n_estimators: 500
+  max_depth: 6
+  learning_rate: 0.05
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 5
+  gamma: 0.1
+  reg_alpha: 0.1
+  reg_lambda: 1.0
+  scale_pos_weight: 66           # ~99/1.5 — compensates for class imbalance
+                                 # TODO: you'll tune this based on your actual ratio
+  random_state: 42
+  n_jobs: -1
+  eval_metric: aucpr             # area under precision-recall — correct metric for imbalanced data
+
+  # Optuna tuning (used in training pipeline)
+  tuning:
+    n_trials: 50
+    direction: maximize
+    metric: average_precision    # same as aucpr — be consistent
+    cv_folds: 5
+
+# ── Decision threshold ────────────────────────────────────────────────────────
+# The model outputs a probability. The threshold is a BUSINESS decision,
+# not a model decision. Set it based on the cost matrix below.
+threshold:
+  default: 0.5                   # placeholder — you'll calculate this properly
+  cost_matrix:
+    false_negative: 500          # missed fraud: avg loss in dollars
+    false_positive: 2            # unnecessary decline: lost transaction value + customer friction
+
+# ── MLflow model registration ─────────────────────────────────────────────────
+mlflow:
+  registered_model_name: fraud-detector
+  artifact_path: model
+  # Promotion requires: precision_recall_auc > 0.85 AND f1_score > 0.75
+  promotion_thresholds:
+    precision_recall_auc: 0.85
+    f1_score: 0.75

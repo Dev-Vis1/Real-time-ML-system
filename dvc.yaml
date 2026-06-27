@@ -1,0 +1,59 @@
+# DVC pipeline — stages are executed in dependency order
+# Run: dvc repro
+# Each stage tracks inputs/outputs for caching and reproducibility
+
+stages:
+
+  generate_raw_data:
+    cmd: python src/data_pipeline/generate_data.py
+    deps:
+      - src/data_pipeline/generate_data.py
+      - configs/feature_config.yaml
+    params:
+      - configs/model_config.yaml:
+          - experiment.name
+    outs:
+      - data/raw/transactions.parquet:
+          desc: "Raw synthetic transaction dataset (~5M rows)"
+          cache: true
+
+  build_features:
+    cmd: python src/data_pipeline/build_features.py
+    deps:
+      - src/data_pipeline/build_features.py
+      - data/raw/transactions.parquet
+      - configs/feature_config.yaml
+    outs:
+      - data/features/offline/:
+          desc: "Offline feature store — Parquet, partitioned by date"
+          cache: true
+
+  validate_data:
+    cmd: python src/data_pipeline/validate_data.py
+    deps:
+      - src/data_pipeline/validate_data.py
+      - data/features/offline/
+    outs:
+      - data/processed/validation_report.json:
+          cache: false          # always re-run validation, don't cache result
+
+  train:
+    cmd: python src/training/train.py
+    deps:
+      - src/training/train.py
+      - data/features/offline/
+      - configs/model_config.yaml
+      - configs/feature_config.yaml
+    outs:
+      - data/processed/model_artifacts/:
+          desc: "Serialized models — IF + XGBoost"
+          cache: true
+
+  push_features_online:
+    cmd: python src/data_pipeline/push_to_redis.py
+    deps:
+      - src/data_pipeline/push_to_redis.py
+      - data/features/offline/
+      - configs/feature_config.yaml
+    # No outs — writes to Redis (external system)
+    # Run this manually after build_features: dvc repro push_features_online
