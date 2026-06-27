@@ -526,17 +526,48 @@ def _prepare_model_features(row: dict[str, Any]) -> pd.DataFrame:
     return x
 
 
+def _normalize_merchant_category(value: str) -> str:
+    raw = (value or "").strip().lower()
+    aliases = {
+        "restaurant": "restaurants",
+        "fashion": "clothing",
+        "others": "utilities",
+    }
+    return aliases.get(raw, raw)
+
+
+def _normalize_country(value: str) -> str:
+    raw = (value or "").strip().upper()
+    if raw == "OTHERS":
+        return "ZZ"
+    return raw
+
+
+def _predict_score_from_model(x: pd.DataFrame) -> float:
+    impl = getattr(_model, "_model_impl", None)
+    sk_model = getattr(impl, "sklearn_model", None)
+
+    if sk_model is not None and hasattr(sk_model, "predict_proba"):
+        proba = sk_model.predict_proba(x)
+        return float(proba[0][1])
+
+    scored = _model.predict(x)
+    return float(scored[0])
+
+
 @app.post("/predict", response_model=PredictResponse)
 def predict(payload: PredictRequest) -> PredictResponse:
     online_features = _read_online_features(payload.user_id)
+    merchant_category = _normalize_merchant_category(payload.merchant_category)
+    country = _normalize_country(payload.country)
 
     row = {
         "user_id": payload.user_id,
         "merchant_id": payload.merchant_id,
         "amount": payload.amount,
-        "merchant_category": payload.merchant_category,
-        "country": payload.country,
-        "user_home_country": payload.country,
+        "merchant_category": merchant_category,
+        "country": country,
+        "user_home_country": country,
         "timestamp": payload.timestamp,
         "hour_of_day": payload.timestamp.hour,
         **online_features,
@@ -545,8 +576,7 @@ def predict(payload: PredictRequest) -> PredictResponse:
     if _model is not None:
         try:
             prepared = _prepare_model_features(row)
-            scored = _model.predict(prepared)
-            score = float(scored[0])
+            score = _predict_score_from_model(prepared)
             score = max(0.0, min(score, 1.0))
             label, risk_level = _risk_band(score)
             return PredictResponse(score=score, label=label, risk_level=risk_level, model_source="mlflow")
