@@ -37,6 +37,9 @@ Per-environment requirements:
 
 Set these via environment variables or secret manager, not in source control:
 
+Reference template in this repo:
+- `configs/.env.production.template`
+
 - `POSTGRES_USER`
 - `POSTGRES_PASSWORD`
 - `POSTGRES_DB`
@@ -53,6 +56,11 @@ Hard requirements:
 - enforce TLS at ingress/load balancer
 - rotate secrets periodically
 - lock down network access to data stores
+
+Template usage:
+1. Copy `configs/.env.production.template` values into your secret manager or CI/CD variable group.
+2. Replace all placeholder empty values before deployment.
+3. Keep the template tracked, but never commit real secrets.
 
 ## 4. Build and release process
 

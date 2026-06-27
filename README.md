@@ -7,6 +7,23 @@ Production-oriented foundation for a real-time fraud detection platform with:
 - observability stack (Prometheus + Grafana)
 - planned online serving path (FastAPI + Redis)
 
+## Architecture diagram
+
+```mermaid
+flowchart LR
+	A[Raw Transactions\nSpark Generator] --> B[Offline Features\nParquet + DVC]
+	B --> C[Training Pipeline]
+	C --> D[MLflow Registry\nProduction Stage]
+	B --> E[Redis Online Features]
+	D --> F[FastAPI Inference API]
+	E --> F
+	F --> G[Prediction Clients]
+	F --> H[Prometheus Metrics]
+	H --> I[Grafana Dashboards]
+```
+
+The current repository has the data generator and observability stack in place, while training and serving components shown above are the intended production target.
+
 ## Repository layout
 
 - `configs/` - feature, model, and monitoring configs
@@ -116,6 +133,7 @@ Running all stages will fail until planned scripts are added.
 
 - [Production Deployment Guide](docs/PRODUCTION_DEPLOYMENT.md)
 - [Production Operations Runbook](docs/PRODUCTION_RUNBOOK.md)
+- [Production Environment Template](configs/.env.production.template)
 
 ## Recommended next implementation milestones
 
