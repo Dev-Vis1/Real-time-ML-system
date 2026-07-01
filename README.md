@@ -203,10 +203,3 @@ Build PDF with Dockerized LaTeX (recommended in this workspace):
 docker run --rm -v "${PWD}:/work" -w /work/docs/book blang/latex:ctanfull pdflatex -interaction=nonstopmode -halt-on-error main.tex
 docker run --rm -v "${PWD}:/work" -w /work/docs/book blang/latex:ctanfull pdflatex -interaction=nonstopmode -halt-on-error main.tex
 ```
-
-## Recommended next implementation milestones
-
-1. Expand prediction API tests to cover model-loaded and fallback paths.
-2. Add `dvc repro` validation coverage for the full stage chain.
-3. Add CI automation for lint, tests, and docs checks.
-4. Harden local secrets management and env validation.
